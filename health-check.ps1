@@ -35,58 +35,75 @@ function Get-SystemInfo {
 }
 
 function Get-CPUMetrics {
+    $measurementOk = $false
+
     try {
-        try {
-            $samples = @()
+        $samples = @()
 
-            $utilityCounter = Get-Counter '\Processor Information(_Total)\% Processor Utility' -SampleInterval 1 -MaxSamples 5 -ErrorAction SilentlyContinue
-            if ($utilityCounter) {
-                $samples += $utilityCounter.CounterSamples | Select-Object -ExpandProperty CookedValue
-            }
+        # Intento primario: counter util (puede no existir en builds modernos)
+        $utilityCounter = Get-Counter '\Processor Information(_Total)\% Processor Utility' -SampleInterval 1 -MaxSamples 5 -ErrorAction SilentlyContinue
+        if ($utilityCounter) {
+            $samples += $utilityCounter.CounterSamples | Select-Object -ExpandProperty CookedValue
+        }
 
-            if ($samples.Count -eq 0) {
-                $cpuCounter = Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 1 -MaxSamples 5 -ErrorAction Stop
+        # Fallback solido: % Processor Time (existe en todos los builds)
+        if ($samples.Count -lt 3) {
+            $cpuCounter = Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 1 -MaxSamples 5 -ErrorAction SilentlyContinue
+            if ($cpuCounter) {
                 $samples += $cpuCounter.CounterSamples | Select-Object -ExpandProperty CookedValue
             }
+        }
 
-            $cpuSamples = @($samples | Where-Object { $_ -ne $null })
-            if ($cpuSamples.Count -eq 0) {
-                throw "Sin muestras validas de CPU"
-            }
+        $cpuSamples = @($samples | Where-Object { $_ -ne $null -and $_ -ge 0 })
+        if ($cpuSamples.Count -lt 3) {
+            throw "Muestras insuficientes de PerformanceCounter"
+        }
 
-            $queueCounter = Get-Counter '\System\Processor Queue Length' -ErrorAction SilentlyContinue
+        $queueCounter = Get-Counter '\System\Processor Queue Length' -ErrorAction SilentlyContinue
 
-            return @{
-                AverageUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Average).Average), 2)
-                PeakUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Maximum).Maximum), 2)
-                QueueLength = if ($queueCounter) { [math]::Round($queueCounter.CounterSamples[0].CookedValue, 2) } else { 0 }
-                SampleSeconds = $cpuSamples.Count
-                Source = "PerformanceCounter"
-            }
-        } catch {
-            $cpuPerf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -ErrorAction SilentlyContinue |
-                Where-Object Name -eq '_Total' |
-                Select-Object -First 1
-            $cpuLoad = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-            $cpuAverage = if ($cpuPerf -and $null -ne $cpuPerf.PercentProcessorTime) { $cpuPerf.PercentProcessorTime } elseif ($cpuLoad) { $cpuLoad.LoadPercentage } else { 0 }
-            $queueLength = if ($cpuPerf -and $null -ne $cpuPerf.ProcessorQueueLength) { $cpuPerf.ProcessorQueueLength } else { 0 }
-
-            return @{
-                AverageUsagePercent = [math]::Round($cpuAverage, 2)
-                PeakUsagePercent = [math]::Round($cpuAverage, 2)
-                QueueLength = [math]::Round($queueLength, 2)
-                SampleSeconds = 1
-                Source = "CIM"
-            }
+        $measurementOk = $true
+        return @{
+            AverageUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Average).Average), 2)
+            PeakUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Maximum).Maximum), 2)
+            QueueLength = if ($queueCounter) { [math]::Round($queueCounter.CounterSamples[0].CookedValue, 2) } else { 0 }
+            SampleSeconds = $cpuSamples.Count
+            Source = "PerformanceCounter"
+            MeasurementOk = $true
         }
     } catch {
-        Write-Warning "Error obteniendo metricas de CPU: $_"
+        # Fallback CIM — snapshot unico, sin promedio ni pico reales
+        $cpuPerf = Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -ErrorAction SilentlyContinue |
+            Where-Object Name -eq '_Total' |
+            Select-Object -First 1
+        $cpuLoad = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+
+        $cpuAverage = $null
+        if ($cpuPerf -and $null -ne $cpuPerf.PercentProcessorTime -and $cpuPerf.PercentProcessorTime -ge 0) {
+            $cpuAverage = $cpuPerf.PercentProcessorTime
+        } elseif ($cpuLoad -and $null -ne $cpuLoad.LoadPercentage -and $cpuLoad.LoadPercentage -ge 0) {
+            $cpuAverage = $cpuLoad.LoadPercentage
+        }
+
+        if ($null -eq $cpuAverage) {
+            Write-Warning "CPU no se pudo medir (PerformanceCounter y CIM fallaron)"
+            return @{
+                AverageUsagePercent = $null
+                PeakUsagePercent = $null
+                QueueLength = 0
+                SampleSeconds = 0
+                Source = "Unavailable"
+                MeasurementOk = $false
+            }
+        }
+
         return @{
-            AverageUsagePercent = 0
-            PeakUsagePercent = 0
-            QueueLength = 0
-            SampleSeconds = 0
-            Source = "Unavailable"
+            AverageUsagePercent = [math]::Round($cpuAverage, 2)
+            PeakUsagePercent = $null   # CIM es snapshot, no hay pico real
+            QueueLength = if ($cpuPerf -and $null -ne $cpuPerf.ProcessorQueueLength) { [math]::Round($cpuPerf.ProcessorQueueLength, 2) } else { 0 }
+            SampleSeconds = 1
+            Source = "CIM"
+            MeasurementOk = $true    # valor real (no promedio), pero mejor que 0% falso
+            CIMOnly = $true          # marca que es snapshot unico, sin serie temporal
         }
     }
 }
@@ -145,7 +162,13 @@ function Get-MemoryMetrics {
 
 function Get-TopProcesses {
     try {
-        $processes = Get-Process -ErrorAction Stop
+        # Filtrar procesos kernel y pseudo-procesos con memoria negativa (vmmemWSL, MemCompression, System, Idle)
+        $processes = Get-Process -ErrorAction Stop | Where-Object {
+            $_.PrivateMemorySize -ge 0 -and
+            $_.WorkingSet -ge 0 -and
+            $_.ProcessName -notin @('vmmemWSL', 'vmmem', 'MemCompression', 'System', 'Idle')
+        }
+
         $grouped = $processes | Group-Object Name | ForEach-Object {
             $group = $_.Group
             [PSCustomObject]@{
@@ -163,6 +186,7 @@ function Get-TopProcesses {
         }
 
         $topByCpu = Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.PrivateMemorySize -ge 0 -and $_.ProcessName -notin @('System', 'Idle') } |
             Sort-Object CPU -Descending |
             Select-Object -First 15 |
             ForEach-Object {
@@ -303,6 +327,13 @@ function Get-RecentEvents {
         $vss8193 = $vss8193Events.Count
         $vss8193LastMessage = if ($vss8193 -gt 0) { [string]$vss8193Events[0].Message } else { "" }
 
+        # BitLocker critico: 24641 (recovery fallo), 24592/24593/24640 (estado/volumen)
+        $bitLockerEvents = @($events | Where-Object {
+            ($_.ProviderName -like '*BitLocker*' -or $_.ProviderName -like '*Bitlocker*') -and
+            ($_.Id -in @(24641, 24592, 24593, 24640))
+        })
+        $bitLockerCritical = $bitLockerEvents.Count
+
         return @{
             TotalErrors = $events.Count
             Grouped = @($grouped)
@@ -311,6 +342,8 @@ function Get-RecentEvents {
             DCOM10010 = $dcom10010
             VSS8193 = $vss8193
             VSS8193LastMessage = $vss8193LastMessage
+            BitLockerCritical = $bitLockerCritical
+            BitLockerLastMessage = if ($bitLockerCritical -gt 0) { [string]$bitLockerEvents[0].Message } else { "" }
         }
     } catch {
         Write-Warning "Error obteniendo eventos: $_"
@@ -322,6 +355,8 @@ function Get-RecentEvents {
             DCOM10010 = 0
             VSS8193 = 0
             VSS8193LastMessage = ""
+            BitLockerCritical = 0
+            BitLockerLastMessage = ""
         }
     }
 }
@@ -403,14 +438,59 @@ function Get-StartupInfo {
 function Compare-WithBaseline {
     param(
         [hashtable]$CurrentMetrics,
-        [string]$BaselinePath
+        [string]$BaselinePath,
+        [hashtable]$BaselineData
     )
 
-    if (-not (Test-Path $BaselinePath)) {
+    if (-not $BaselineData -and -not (Test-Path $BaselinePath)) {
         return @{
             Status = "Sin baseline"
             Differences = @()
+            BaselineAge = $null
         }
+    }
+
+    if (-not $BaselineData) {
+        try {
+            $raw = Get-Content -Raw -Path $BaselinePath | ConvertFrom-Json
+            # PowerShell 5.1 no soporta ConvertFrom-Json -AsHashtable, convertir manualmente
+            $BaselineData = @{
+                Timestamp = $raw.Timestamp
+                System = @{
+                    UptimeDays = $raw.System.UptimeDays
+                    CpuAverage = $raw.System.CpuAverage
+                }
+                Memory = @{
+                    RAMUsedPercent = $raw.Memory.RAMUsedPercent
+                    CommitPercent = $raw.Memory.CommitPercent
+                    PoolNonPagedGB = $raw.Memory.PoolNonPagedGB
+                    PagefileUsedGB = $raw.Memory.PagefileUsedGB
+                }
+                Disk = @{
+                    FreePercent = $raw.Disk.FreePercent
+                    ActiveTimePercent = $raw.Disk.ActiveTimePercent
+                }
+                Events = @{
+                    NDIS10317 = $raw.Events.NDIS10317
+                    DiskErrors = $raw.Events.DiskErrors
+                    VSS8193 = $raw.Events.VSS8193
+                }
+            }
+        } catch {
+            return @{
+                Status = "Sin baseline"
+                Differences = @()
+                BaselineAge = $null
+            }
+        }
+    }
+
+    $baselineAge = $null
+    if ($BaselineData.Timestamp) {
+        try {
+            $baselineTs = [datetime]$BaselineData.Timestamp
+            $baselineAge = [math]::Round(((Get-Date) - $baselineTs).TotalHours, 1)
+        } catch {}
     }
 
     try {
@@ -471,12 +551,14 @@ function Compare-WithBaseline {
         return @{
             Status = $status
             Differences = $differences
+            BaselineAge = $baselineAge
         }
     } catch {
         Write-Warning "Error comparando con baseline: $_"
         return @{
             Status = "Error de comparacion"
             Differences = @()
+            BaselineAge = $null
         }
     }
 }
@@ -544,6 +626,10 @@ function Get-HealthScore {
 
     $score = 100
     $findings = @()
+    $baselineConfidence = ($Data.Comparison.Status -ne "Sin baseline")
+    if (-not $baselineConfidence) {
+        $findings += "Score sin baseline de referencia (confianza baja)"
+    }
 
     if ($Data.Memory.RAMUsedPercent -ge 90) { $score -= 25; $findings += "RAM muy alta" }
     elseif ($Data.Memory.RAMUsedPercent -ge 80) { $score -= 12; $findings += "RAM alta" }
@@ -551,8 +637,17 @@ function Get-HealthScore {
     if ($Data.Memory.CommitPercent -ge 90) { $score -= 20; $findings += "Commit alto" }
     elseif ($Data.Memory.CommitPercent -ge 80) { $score -= 10; $findings += "Commit elevado" }
 
-    if ($Data.CPU.AverageUsagePercent -ge 85) { $score -= 15; $findings += "CPU sostenida alta" }
-    elseif ($Data.CPU.AverageUsagePercent -ge 60) { $score -= 8; $findings += "CPU moderadamente alta" }
+    # Pool no paginado: 1-2 GB esperable con 64 GB RAM. >2 GB = driver leak probable.
+    if ($Data.Memory.PoolNonPagedGB -ge 4) { $score -= 15; $findings += "Pool no paginado muy alto (posible leak de driver)" }
+    elseif ($Data.Memory.PoolNonPagedGB -ge 2.5) { $score -= 8; $findings += "Pool no paginado elevado" }
+
+    if ($null -ne $Data.CPU.AverageUsagePercent -and $Data.CPU.AverageUsagePercent -ge 85) { $score -= 15; $findings += "CPU sostenida alta" }
+    elseif ($null -ne $Data.CPU.AverageUsagePercent -and $Data.CPU.AverageUsagePercent -ge 60) { $score -= 8; $findings += "CPU moderadamente alta" }
+
+    # Si la CPU no se midio, no penalizar pero avisar
+    if ($Data.CPU.MeasurementOk -eq $false) {
+        $findings += "CPU no medida (PerformanceCounter y CIM fallaron)"
+    }
 
     if ($Data.Disk.FreePercent -lt 8) { $score -= 20; $findings += "Disco del sistema casi lleno" }
     elseif ($Data.Disk.FreePercent -lt 15) { $score -= 10; $findings += "Poco espacio libre en disco" }
@@ -565,6 +660,10 @@ function Get-HealthScore {
 
     if ($Data.Events.DiskErrors -gt 0) { $score -= 25; $findings += "Errores de disco en eventos" }
     if ($Data.Events.VSS8193 -gt 0) { $score -= 5; $findings += "VSS 8193 requiere revision" }
+    if ($Data.Events.BitLockerCritical -gt 0) {
+        $score -= 15
+        $findings += "BitLocker reporta eventos criticos (revisar TPM/Sleep)"
+    }
     if (($Data.Events.TotalErrors - $Data.Events.DCOM10010) -gt 10) { $score -= 6; $findings += "Errores no rutinarios recientes" }
     elseif (($Data.Events.TotalErrors - $Data.Events.DCOM10010) -gt 3) { $score -= 3; $findings += "Algunos errores recientes a revisar" }
 
@@ -678,11 +777,21 @@ function New-HealthCheckReport {
         "Advertencia" { "[ADVERTENCIA]" }
         "Critico" { "[CRITICO]" }
         "Sin baseline" { "[SIN BASELINE]" }
+        "Baseline inicial" { "[INICIAL]" }
         default { "[DESCONOCIDO]" }
     }
 
     $uptimeStatus = Get-MetricStatus -Value $Data.System.UptimeDays -Warning 7 -Critical 10
-    $cpuStatus = Get-MetricStatus -Value $Data.CPU.AverageUsagePercent -Warning 60 -Critical 85
+    # CPU: si no se midio, mostrar NO MEDIDO en lugar de OK falso
+    $cpuStatus = if ($Data.CPU.MeasurementOk -eq $false) {
+        "[NO MEDIDO]"
+    } elseif ($null -eq $Data.CPU.AverageUsagePercent) {
+        "[NO MEDIDO]"
+    } else {
+        Get-MetricStatus -Value $Data.CPU.AverageUsagePercent -Warning 60 -Critical 85
+    }
+    $cpuPeakDisplay = if ($null -eq $Data.CPU.PeakUsagePercent) { "N/A" } else { "$($Data.CPU.PeakUsagePercent)%" }
+    $cpuSampleNote = if ($Data.CPU.CIMOnly -eq $true) { " (snapshot, sin promedio)" } else { "" }
     $ramStatus = Get-MetricStatus -Value $Data.Memory.RAMUsedPercent -Warning 80 -Critical 90
     $commitStatus = Get-MetricStatus -Value $Data.Memory.CommitPercent -Warning 80 -Critical 90
     $pagefileStatus = Get-MetricStatus -Value $Data.Memory.PagefileUsedGB -Warning 2 -Critical 8
@@ -698,6 +807,7 @@ function New-HealthCheckReport {
     $ndisStatus = if ($Data.Events.NDIS10317 -gt 0) { "[ADVERTENCIA]" } else { "[OK]" }
     $diskErrorsStatus = if ($Data.Events.DiskErrors -gt 0) { "[CRITICO]" } else { "[OK]" }
     $vssStatus = if ($Data.Events.VSS8193 -gt 0) { "[ADVERTENCIA]" } else { "[OK]" }
+    $bitLockerStatus = if ($Data.Events.BitLockerCritical -gt 0) { "[CRITICO]" } else { "[OK]" }
 
     $content = @"
 # PC Health Check
@@ -717,15 +827,16 @@ $($Data.Summary.ExecutiveSummary)
 | Metrica | Valor actual | Estado |
 |---------|--------------|--------|
 | Uptime | $($Data.System.UptimeHuman) | $uptimeStatus |
-| CPU promedio | $($Data.CPU.AverageUsagePercent)% | $cpuStatus |
-| CPU pico | $($Data.CPU.PeakUsagePercent)% | N/A |
-| RAM usada | $($Data.Memory.RAMUsedGB) GB ($($Data.Memory.RAMUsedPercent)%) | $ramStatus |
+    | CPU promedio | $(if ($null -eq $Data.CPU.AverageUsagePercent) { "[NO MEDIDO]" } else { "$($Data.CPU.AverageUsagePercent)%" })$cpuSampleNote | $cpuStatus |
+    | CPU pico | $cpuPeakDisplay | N/A |
+    | RAM usada | $($Data.Memory.RAMUsedGB) GB ($($Data.Memory.RAMUsedPercent)%) | $ramStatus |
 | Commit | $($Data.Memory.CommitCurrentGB) GB / $($Data.Memory.CommitLimitGB) GB ($($Data.Memory.CommitPercent)%) | $commitStatus |
 | Disco libre ($($Data.Disk.Drive)) | $($Data.Disk.FreeGB) GB ($($Data.Disk.FreePercent)%) | $diskStatus |
 | Actividad de disco | $($Data.Disk.ActiveTimePercent)% | $diskActivityStatus |
 | Errores recientes | $($Data.Events.TotalErrors) | $eventStatus |
-| VSS 8193 | $($Data.Events.VSS8193) | $vssStatus |
-| WSL corriendo | $wslRunningText | N/A |
+    | VSS 8193 | $($Data.Events.VSS8193) | $vssStatus |
+    | BitLocker critico | $($Data.Events.BitLockerCritical) | $bitLockerStatus |
+    | WSL corriendo | $wslRunningText | N/A |
 | Docker corriendo | $dockerRunningText | N/A |
 
 ---
@@ -751,14 +862,14 @@ $($Data.Summary.ExecutiveSummary)
 ### CPU y memoria
 
 | Metrica | Valor |
-|---------|-------|
-| CPU promedio | $($Data.CPU.AverageUsagePercent)% |
-| CPU pico | $($Data.CPU.PeakUsagePercent)% |
-| Cola de CPU | $($Data.CPU.QueueLength) |
-| RAM total | $($Data.Memory.RAMTotalGB) GB |
-| RAM libre | $($Data.Memory.RAMFreeGB) GB |
-| Pagefile usado | $($Data.Memory.PagefileUsedMB) MB |
-| Pool no paginado | $($Data.Memory.PoolNonPagedGB) GB |
+    |---------|-------|
+    | CPU promedio | $(if ($null -eq $Data.CPU.AverageUsagePercent) { "[NO MEDIDO] (fuente: $($Data.CPU.Source))" } else { "$($Data.CPU.AverageUsagePercent)% (fuente: $($Data.CPU.Source))$cpuSampleNote" }) |
+    | CPU pico | $cpuPeakDisplay |
+    | Cola de CPU | $($Data.CPU.QueueLength) |
+    | RAM total | $($Data.Memory.RAMTotalGB) GB |
+    | RAM libre | $($Data.Memory.RAMFreeGB) GB |
+    | Pagefile usado | $($Data.Memory.PagefileUsedMB) MB |
+    | Pool no paginado | $($Data.Memory.PoolNonPagedGB) GB |
 
 ### Top procesos por memoria
 
@@ -852,6 +963,7 @@ Indicadores rapidos:
 - Errores de disco: $diskErrorsStatus ($($Data.Events.DiskErrors))
 - DCOM 10010: $($Data.Events.DCOM10010)
 - VSS 8193: $vssStatus ($($Data.Events.VSS8193))
+- BitLocker critico: $bitLockerStatus ($($Data.Events.BitLockerCritical))$(if ($Data.Events.BitLockerCritical -gt 0) { " - revisar TPM/Sleep" } else { "" })
 
 ---
 
@@ -981,7 +1093,41 @@ function Invoke-HealthCheck {
     $data.Startup = Get-StartupInfo
 
     Write-Host "`nComparando con baseline..." -ForegroundColor Yellow
-    $comparison = Compare-WithBaseline -CurrentMetrics $data -BaselinePath $baselinePath
+    # Si vamos a guardar baseline nuevo, primero comparamos contra el viejo (si existe)
+    # para que el usuario vea diferencias reales y no contra el snapshot recien guardado.
+    $existingBaselineData = $null
+    if ($SaveBaseline -and (Test-Path $baselinePath)) {
+        try {
+            $rawExisting = Get-Content -Raw -Path $baselinePath | ConvertFrom-Json
+            # PowerShell 5.1 no soporta -AsHashtable, convertir manualmente
+            $existingBaselineData = @{
+                Timestamp = $rawExisting.Timestamp
+                System = @{
+                    UptimeDays = $rawExisting.System.UptimeDays
+                    CpuAverage = $rawExisting.System.CpuAverage
+                }
+                Memory = @{
+                    RAMUsedPercent = $rawExisting.Memory.RAMUsedPercent
+                    CommitPercent = $rawExisting.Memory.CommitPercent
+                    PoolNonPagedGB = $rawExisting.Memory.PoolNonPagedGB
+                    PagefileUsedGB = $rawExisting.Memory.PagefileUsedGB
+                }
+                Disk = @{
+                    FreePercent = $rawExisting.Disk.FreePercent
+                    ActiveTimePercent = $rawExisting.Disk.ActiveTimePercent
+                }
+                Events = @{
+                    NDIS10317 = $rawExisting.Events.NDIS10317
+                    DiskErrors = $rawExisting.Events.DiskErrors
+                    VSS8193 = $rawExisting.Events.VSS8193
+                }
+            }
+        } catch {
+            $existingBaselineData = $null
+        }
+    }
+
+    $comparison = Compare-WithBaseline -CurrentMetrics $data -BaselinePath $baselinePath -BaselineData $existingBaselineData
     $data.Comparison = $comparison
     $data.HealthScore = Get-HealthScore -Data $data
 
@@ -998,19 +1144,30 @@ function Invoke-HealthCheck {
         ExecutiveSummary = $summary
     }
 
-    Write-Host "`nGenerando reportes..." -ForegroundColor Yellow
-    $reportPath = New-HealthCheckReport -ReportPath $reportsPath -Data $data -Comparison $comparison
-    $jsonReportPath = Export-HealthCheckJson -ReportPath $reportsPath -Data $data
-
     if ($SaveBaseline) {
         Write-Host "`nGuardando baseline..." -ForegroundColor Yellow
         Save-Baseline -Data $data -Path $baselinePath
+        # Si no habia baseline previo, el reporte no debe decir "Sin baseline" como si fuera un problema
+        if ($comparison.Status -eq "Sin baseline") {
+            $comparison = @{
+                Status = "Baseline inicial"
+                Differences = @()
+                BaselineAge = 0
+            }
+            $data.Comparison = $comparison
+            Write-Host "Este es tu primer baseline. Los proximos runs mostraran diferencias." -ForegroundColor Cyan
+        }
     }
+
+    Write-Host "`nGenerando reportes..." -ForegroundColor Yellow
+    $reportPath = New-HealthCheckReport -ReportPath $reportsPath -Data $data -Comparison $comparison
+    $jsonReportPath = Export-HealthCheckJson -ReportPath $reportsPath -Data $data
 
     $finalStatusColor = switch ($comparison.Status) {
         "OK" { "Green" }
         "Advertencia" { "Yellow" }
         "Critico" { "Red" }
+        "Baseline inicial" { "Cyan" }
         default { "White" }
     }
     $statusEmoji = switch ($comparison.Status) {
@@ -1018,6 +1175,7 @@ function Invoke-HealthCheck {
         "Advertencia" { "[ADVERTENCIA]" }
         "Critico" { "[CRITICO]" }
         "Sin baseline" { "[SIN BASELINE]" }
+        "Baseline inicial" { "[INICIAL]" }
         default { "[?]" }
     }
 

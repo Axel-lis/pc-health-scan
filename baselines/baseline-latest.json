@@ -1,0 +1,22 @@
+﻿{
+    "Events":  {
+                   "DiskErrors":  0,
+                   "VSS8193":  0,
+                   "NDIS10317":  0
+               },
+    "Timestamp":  "2026-09-11 18:41:02",
+    "Memory":  {
+                   "CommitPercent":  62.3,
+                   "RAMUsedPercent":  50.71,
+                   "PagefileUsedGB":  0.1,
+                   "PoolNonPagedGB":  3.245
+               },
+    "Disk":  {
+                 "FreePercent":  52.78,
+                 "ActiveTimePercent":  0
+             },
+    "System":  {
+                   "UptimeDays":  3.11,
+                   "CpuAverage":  5
+               }
+}
