@@ -34,13 +34,13 @@ goto menu
 :run_check
 echo.
 echo Ejecutando diagnostico...
-powershell.exe -ExecutionPolicy Bypass -NoProfile -File "%~dp0health-check.ps1"
+powershell.exe -ExecutionPolicy Bypass -NoProfile -File "%~dp0health-check.ps1" -NoPause
 goto after_action
 
 :run_baseline
 echo.
 echo Ejecutando diagnostico y guardando baseline...
-powershell.exe -ExecutionPolicy Bypass -NoProfile -File "%~dp0health-check.ps1" -SaveBaseline
+powershell.exe -ExecutionPolicy Bypass -NoProfile -File "%~dp0health-check.ps1" -SaveBaseline -NoPause
 goto after_action
 
 :clean_temp

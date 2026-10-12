@@ -33,7 +33,9 @@ function New-DesktopShortcut {
     $shortcut.TargetPath = $batPath
     $shortcut.WorkingDirectory = $scriptPath
     $shortcut.Description = "PC Health Check - Herramienta de diagnóstico de rendimiento"
-    $shortcut.IconLocation = "$env:SystemRoot\System32\mspaint.exe"
+    # ponytail: icono nativo de monitor de rendimiento, sin .ico nuevo ni dependencias
+    $shortcut.IconLocation = "$env:SystemRoot\System32\perfmon.exe,0"
+    $shortcut.WindowStyle = 1
     
     $shortcut.Save()
     

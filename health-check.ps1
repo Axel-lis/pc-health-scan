@@ -35,8 +35,59 @@ function Get-SystemInfo {
 }
 
 function Get-CPUMetrics {
-    $measurementOk = $false
+    param(
+        [int]$SampleSeconds = 5   # 0 = snapshot rapido (compatibilidad); >0 = muestreo temporal
+    )
 
+    # --- Modo muestreo: Get-Counter a lo largo de N segundos ---
+    if ($SampleSeconds -gt 0) {
+        try {
+            $start = Get-Date
+            # Intentar el counter en ingles primero; caer al localizado si falla
+            # (sistemas en espanol tienen "Procesador" / "% de tiempo de procesador").
+            $counterPaths = @(
+                '\Processor(_Total)\% Processor Time',
+                '\Procesador(_Total)\% de tiempo de procesador'
+            )
+            $counter = $null
+            foreach ($p in $counterPaths) {
+                try {
+                    $counter = Get-Counter $p -SampleInterval 1 -MaxSamples $SampleSeconds -ErrorAction Stop
+                    if ($counter) { break }
+                } catch {
+                    $counter = $null
+                }
+            }
+            if (-not $counter) { throw "Ningun counter de CPU disponible" }
+
+            $cpuSamples = @($counter.CounterSamples | Select-Object -ExpandProperty CookedValue | Where-Object { $_ -ne $null -and $_ -ge 0 })
+            if ($cpuSamples.Count -lt 3) { throw "Muestras insuficientes de Get-Counter" }
+
+            # Queue length: probar ambos nombres
+            $queueCounter = $null
+            foreach ($qp in @('\System\Processor Queue Length', '\Sistema\Longitud de cola del procesador')) {
+                $queueCounter = Get-Counter $qp -ErrorAction SilentlyContinue
+                if ($queueCounter) { break }
+            }
+            $duration = [math]::Round(((Get-Date) - $start).TotalSeconds, 2)
+
+            return @{
+                AverageUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Average).Average), 2)
+                PeakUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Maximum).Maximum), 2)
+                QueueLength = if ($queueCounter) { [math]::Round($queueCounter.CounterSamples[0].CookedValue, 2) } else { 0 }
+                SampleSeconds = $cpuSamples.Count
+                DurationSeconds = $duration
+                Source = "PerformanceCounter"
+                MeasurementOk = $true
+                CIMOnly = $false
+            }
+        } catch {
+            Write-Warning "CPU sampling falló, cayendo a snapshot: $_"
+            # cae al modo snapshot
+        }
+    }
+
+    # --- Modo snapshot (preserva comportamiento original, sin promedio ni pico reales) ---
     try {
         $samples = @()
 
@@ -61,14 +112,15 @@ function Get-CPUMetrics {
 
         $queueCounter = Get-Counter '\System\Processor Queue Length' -ErrorAction SilentlyContinue
 
-        $measurementOk = $true
         return @{
             AverageUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Average).Average), 2)
             PeakUsagePercent = [math]::Round((($cpuSamples | Measure-Object -Maximum).Maximum), 2)
             QueueLength = if ($queueCounter) { [math]::Round($queueCounter.CounterSamples[0].CookedValue, 2) } else { 0 }
             SampleSeconds = $cpuSamples.Count
+            DurationSeconds = [math]::Round($cpuSamples.Count, 2)
             Source = "PerformanceCounter"
             MeasurementOk = $true
+            CIMOnly = $false
         }
     } catch {
         # Fallback CIM — snapshot unico, sin promedio ni pico reales
@@ -91,8 +143,10 @@ function Get-CPUMetrics {
                 PeakUsagePercent = $null
                 QueueLength = 0
                 SampleSeconds = 0
+                DurationSeconds = 0
                 Source = "Unavailable"
                 MeasurementOk = $false
+                CIMOnly = $false
             }
         }
 
@@ -101,6 +155,7 @@ function Get-CPUMetrics {
             PeakUsagePercent = $null   # CIM es snapshot, no hay pico real
             QueueLength = if ($cpuPerf -and $null -ne $cpuPerf.ProcessorQueueLength) { [math]::Round($cpuPerf.ProcessorQueueLength, 2) } else { 0 }
             SampleSeconds = 1
+            DurationSeconds = 0
             Source = "CIM"
             MeasurementOk = $true    # valor real (no promedio), pero mejor que 0% falso
             CIMOnly = $true          # marca que es snapshot unico, sin serie temporal
@@ -214,26 +269,7 @@ function Get-TopProcesses {
     }
 }
 
-function Get-ASUSServices {
-    try {
-        $keywords = @('ASUS', 'Armoury', 'ROG', 'AURA', 'GameSDK')
-        return Get-Service | Where-Object {
-            $service = $_
-            $keywords | Where-Object { $service.DisplayName -like "*$_*" -or $service.Name -like "*$_*" }
-        } | ForEach-Object {
-            [PSCustomObject]@{
-                Name = $_.Name
-                DisplayName = $_.DisplayName
-                Status = $_.Status
-                StartType = $_.StartType
-            }
-        }
-    } catch {
-        Write-Warning "Error obteniendo servicios ASUS: $_"
-        return @()
-    }
-}
-
+# ponytail: Get-ASUSServices sin uso en renderer/score/.md, eliminado
 function Get-DiskInfo {
     try {
         $volumes = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" -ErrorAction Stop | Sort-Object DeviceID
@@ -291,6 +327,186 @@ function Get-DiskInfo {
             ActiveTimePercent = 0
             Volumes = @()
         }
+    }
+}
+
+function Get-DiskHealth {
+    # Lee SMART y reliability counters por disco fisico.
+    # Si smartctl esta disponible (binario portable), lo intenta primero para cada disco;
+    # si smartctl falla para un disco, cae al path WMI/Get-StorageReliabilityCounter.
+    # Metadata siempre desde Get-PhysicalDisk (no requiere admin).
+    # Expone $Script:DiskHealthHint y $Script:DiskHealthSmartCtlAvailable para el renderer.
+    param(
+        [string]$SmartCtlPath = (Join-Path $PSScriptRoot "tools\smartmontools\bin\smartctl.exe")
+    )
+
+    $Script:DiskHealthHint = $null
+    $Script:DiskHealthSmartCtlAvailable = $false
+
+    # Detectar si smartctl existe y responde a -V (no requiere admin)
+    if ($SmartCtlPath -and (Test-Path -LiteralPath $SmartCtlPath)) {
+        try {
+            $vOut = & $SmartCtlPath -V 2>$null
+            if ($LASTEXITCODE -eq 0 -and ($vOut -join "`n") -match 'smartctl\s+\d+\.\d+') {
+                $Script:DiskHealthSmartCtlAvailable = $true
+            }
+        } catch { $Script:DiskHealthSmartCtlAvailable = $false }
+    }
+
+    try {
+        $disks = Get-PhysicalDisk -ErrorAction Stop
+        if (-not $disks) { return @() }
+
+        $results = foreach ($disk in $disks) {
+            # --- Intentar smartctl primero (solo si esta disponible) ---
+            $smartCtlData = $null
+            $usedSmartCtl = $false
+            if ($Script:DiskHealthSmartCtlAvailable) {
+                $isNvme = ($null -ne $disk.MediaType) -and ([string]$disk.MediaType -match 'NVMe')
+                $devName = if ($isNvme) { "/dev/nvme$($disk.DeviceId)" } else { "/dev/pd$($disk.DeviceId)" }
+                try {
+                    $jOut = & $SmartCtlPath -a -j $devName 2>$null
+                } catch { $jOut = $null }
+                if ($jOut) {
+                    try {
+                        $raw = ($jOut -join "`n").TrimStart([char]0xFEFF)
+                        $smartCtlData = $raw | ConvertFrom-Json -ErrorAction Stop
+                        $usedSmartCtl = $true
+                    } catch { $smartCtlData = $null; $usedSmartCtl = $false }
+                }
+            }
+
+            # --- Fallback WMI si smartctl no dio datos para este disco ---
+            $counter = $null
+            if (-not $usedSmartCtl) {
+                try {
+                    $counter = $disk | Get-StorageReliabilityCounter -ErrorAction Stop
+                } catch {
+                    $counter = $null
+                    if ($_.FullyQualifiedErrorId -match 'MI RESULT 2') {
+                        $Script:DiskHealthHint = 'Los contadores SMART requieren ejecutar el script como administrador. Sin permisos elevados solo se muestran datos basicos del disco (modelo, tipo, tamano, salud).'
+                    }
+                }
+            }
+
+            # --- Extraer campos segun fuente ---
+            $temp = $null; $powerOn = $null; $wear = $null; $reallocated = $null
+            $readUnc = $null; $writeUnc = $null; $predict = 'Desconocido'
+            $unsafeShutdowns = $null; $mediaErrors = $null; $availableSpare = $null
+            $powerCycles = $null
+
+            if ($usedSmartCtl -and $smartCtlData) {
+                $nvmeHealth = $smartCtlData.nvme_smart_health_information_log
+                if ($nvmeHealth) {
+                    # NVMe: campos en nvme_smart_health_information_log
+                    $temp = [int]$nvmeHealth.temperature
+                    $powerOn = [int64]$nvmeHealth.power_on_hours
+                    $powerCycles = [int64]$nvmeHealth.power_cycles
+                    $wear = [int]$nvmeHealth.percentage_used
+                    $unsafeShutdowns = [int64]$nvmeHealth.unsafe_shutdowns
+                    $mediaErrors = [int64]$nvmeHealth.media_and_data_integrity_errors
+                    $availableSpare = [int]$nvmeHealth.available_spare
+                    $critWarn = [int]$nvmeHealth.critical_warning
+                    $predict = if ($critWarn -ne 0) { 'Si' } else { 'No' }
+                    $reallocated = $null  # NVMe no expone reallocated sectors en este log
+                } else {
+                    # ATA: campos en temperature/power_on_time/ata_smart_attributes
+                    $tempObj = $smartCtlData.temperature
+                    if ($tempObj -and ($tempObj.PSObject.Properties.Match('current').Count -gt 0)) {
+                        $temp = [int]$tempObj.current
+                    }
+                    $po = $smartCtlData.power_on_time
+                    if ($po -and ($po.PSObject.Properties.Match('hours').Count -gt 0)) {
+                        $powerOn = [int64]$po.hours
+                    }
+                    if ($smartCtlData.power_cycle_count) { $powerCycles = [int64]$smartCtlData.power_cycle_count }
+
+                    $attrTable = $smartCtlData.ata_smart_attributes
+                    if ($attrTable -and $attrTable.table) {
+                        # ID 5 = Reallocated_Sector_Count
+                        $row = $attrTable.table | Where-Object { $_.id -eq 5 } | Select-Object -First 1
+                        if ($row -and $row.raw -and ($row.raw.PSObject.Properties.Match('value').Count -gt 0)) {
+                            $reallocated = [int64]$row.raw.value
+                        }
+                        # ID 177 = Wear_Leveling_Count (algunos SSD reportan desgaste aqui)
+                        $wearRow = $attrTable.table | Where-Object { $_.id -eq 177 } | Select-Object -First 1
+                        if ($wearRow -and $wearRow.raw -and ($wearRow.raw.PSObject.Properties.Match('value').Count -gt 0)) {
+                            $wear = 100 - [int]$wearRow.raw.value
+                        }
+                    }
+                    $ss = $smartCtlData.smart_status
+                    if ($ss) {
+                        $predict = switch ([string]$ss.passed) {
+                            'True' { 'No' }
+                            'False' { 'Si' }
+                            default { 'Desconocido' }
+                        }
+                    }
+                }
+            } else {
+                # WMI fallback
+                $temp = if ($counter -and $null -ne $counter.Temperature) { [math]::Round($counter.Temperature, 1) } else { $null }
+                $powerOn = if ($counter -and $null -ne $counter.PowerOnHours) { [int64]$counter.PowerOnHours } else { $null }
+                $wear = if ($counter -and $null -ne $counter.Wear) { [int]$counter.Wear } else { $null }
+                $readUnc = if ($counter -and $null -ne $counter.ReadErrorsUncorrected) { [int64]$counter.ReadErrorsUncorrected } else { $null }
+                $writeUnc = if ($counter -and $null -ne $counter.WriteErrorsUncorrected) { [int64]$counter.WriteErrorsUncorrected } else { $null }
+                $predict = switch ([string]$disk.HealthStatus) {
+                    'Healthy' { 'No' }
+                    'Warning' { 'Posible' }
+                    'Unhealthy' { 'Si' }
+                    default { 'Desconocido' }
+                }
+
+                # Reallocated sectors: best-effort via WMI SMART (atributo ID 5)
+                # NVMe normalmente no expone esta clase — degradar con N/A silenciosamente
+                try {
+                    $smartList = Get-CimInstance -Namespace root\wmi -ClassName MSStorageDriver_ATAPISmartData -ErrorAction SilentlyContinue
+                    $smart = $smartList | Where-Object { $_.InstanceName -like "*$($disk.DeviceId)*" } | Select-Object -First 1
+                    if (-not $smart) {
+                        $smart = $smartList | Where-Object { $_.InstanceName -like "*$($disk.UniqueId)*" } | Select-Object -First 1
+                    }
+                    if ($smart -and $smart.VendorSpecific) {
+                        $vs = $smart.VendorSpecific
+                        if ($vs.Length -ge 362) {
+                            for ($i = 0; $i -lt 30; $i++) {
+                                $off = 2 + $i * 12
+                                $id = [int]$vs[$off]
+                                if ($id -eq 5) {
+                                    $reallocated = ([uint32]$vs[$off + 5]) + ([uint32]$vs[$off + 6] * 256) + ([uint32]$vs[$off + 7] * 65536) + ([uint32]$vs[$off + 8] * 16777216)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } catch { $reallocated = $null }
+            }
+
+            [PSCustomObject]@{
+                DeviceId = $disk.DeviceId
+                Model = $disk.FriendlyName
+                MediaType = if ($disk.MediaType) { [string]$disk.MediaType } else { 'Desconocido' }
+                SizeGB = if ($disk.Size) { [math]::Round($disk.Size / 1GB, 2) } else { 0 }
+                HealthStatus = [string]$disk.HealthStatus
+                OperationalStatus = [string]$disk.OperationalStatus
+                TemperatureC = $temp
+                PowerOnHours = $powerOn
+                WearPercent = $wear
+                ReallocatedSectors = $reallocated
+                PredictFailure = $predict
+                ReadErrorsUncorrected = $readUnc
+                WriteErrorsUncorrected = $writeUnc
+                # smartctl-only fields (additive; null cuando no se uso smartctl o no aplica)
+                SmartCtlUsed = $usedSmartCtl
+                UnsafeShutdowns = $unsafeShutdowns
+                AvailableSparePercent = $availableSpare
+                MediaErrors = $mediaErrors
+                PowerCycles = $powerCycles
+            }
+        }
+        return @($results)
+    } catch {
+        Write-Warning "Error obteniendo salud SMART: $_"
+        return @()
     }
 }
 
@@ -432,6 +648,158 @@ function Get-StartupInfo {
     } catch {
         Write-Warning "Error obteniendo info de inicio: $_"
         return @()
+    }
+}
+
+function Get-ReportTrend {
+    param(
+        [string]$ReportsPath,
+        [hashtable]$CurrentData,   # datos del run actual (la "medicion mas reciente")
+        [int]$Days = 7             # cantidad maxima de reportes a leer (incluye el actual)
+    )
+
+    $result = @{
+        ReportCount = 0
+        DaysRequested = $Days
+        Rows = @()
+    }
+
+    try {
+        # El nombre de archivo es health-check-yyyy-MM-dd-HH-mm-ss.json
+        # Ordenar lexicograficamente == ordenar cronologicamente
+        # ponytail: N incluye current, por eso se leen N-1 archivos previos
+        $files = Get-ChildItem -Path $ReportsPath -Filter 'health-check-*.json' -File -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            Select-Object -First ([Math]::Max(0, $Days - 1))
+
+        # Construir la fila del run actual
+        # UnsafeShutdowns: primer disco del array DiskHealth, $null si falta o es null
+        $currentUnsafe = $null
+        if ($CurrentData -and $CurrentData.DiskHealth) {
+            $dh0 = @($CurrentData.DiskHealth) | Select-Object -First 1
+            if ($dh0 -and $null -ne $dh0.UnsafeShutdowns) { $currentUnsafe = [int]$dh0.UnsafeShutdowns }
+        }
+
+        $currentRow = $null
+        if ($CurrentData -and $CurrentData.System -and $CurrentData.HealthScore) {
+            $currentRow = @{
+                Timestamp = $CurrentData.System.Timestamp
+                Source = 'current'
+                HealthScore = [int]$CurrentData.HealthScore.Value
+                RAMUsedPercent = [double]$CurrentData.Memory.RAMUsedPercent
+                CommitPercent = [double]$CurrentData.Memory.CommitPercent
+                DiskFreePercent = [double]$CurrentData.Disk.FreePercent
+                TotalErrors = [int]$CurrentData.Events.TotalErrors
+                UnsafeShutdowns = $currentUnsafe
+            }
+        }
+
+        # Construir filas de reportes previos desde disco
+        $priorRows = foreach ($file in $files) {
+            try {
+                $raw = Get-Content -Raw -Path $file.FullName | ConvertFrom-Json -ErrorAction Stop
+                if (-not $raw.System -or -not $raw.HealthScore -or -not $raw.Memory -or -not $raw.Disk -or -not $raw.Events) {
+                    continue
+                }
+                # UnsafeShutdowns: primer disco, $null si el campo falta o es null (back-compat con JSONs viejos)
+                $priorUnsafe = $null
+                if ($raw.DiskHealth) {
+                    $dh0 = @($raw.DiskHealth) | Select-Object -First 1
+                    if ($dh0 -and $null -ne $dh0.UnsafeShutdowns) { $priorUnsafe = [int]$dh0.UnsafeShutdowns }
+                }
+                [PSCustomObject]@{
+                    Timestamp = [string]$raw.System.Timestamp
+                    Source = 'file'
+                    HealthScore = [int]$raw.HealthScore.Value
+                    RAMUsedPercent = [double]$raw.Memory.RAMUsedPercent
+                    CommitPercent = [double]$raw.Memory.CommitPercent
+                    DiskFreePercent = [double]$raw.Disk.FreePercent
+                    TotalErrors = [int]$raw.Events.TotalErrors
+                    UnsafeShutdowns = $priorUnsafe
+                }
+            } catch {
+                continue
+            }
+        }
+
+        $allRows = @($priorRows)
+        if ($currentRow) { $allRows = @($currentRow) + $allRows }
+        $result.ReportCount = $allRows.Count
+
+        # Calcular delta = current - prior para cada fila previa
+        if ($currentRow -and $allRows.Count -ge 2) {
+            $result.Rows = foreach ($row in $allRows) {
+                if ($row.Source -eq 'current') {
+                    [PSCustomObject]@{
+                        Timestamp = $row.Timestamp
+                        Source = 'current'
+                        HealthScore = $row.HealthScore
+                        HealthScoreDelta = 0
+                        RAMUsedPercent = $row.RAMUsedPercent
+                        RAMUsedPercentDelta = 0
+                        CommitPercent = $row.CommitPercent
+                        CommitPercentDelta = 0
+                        DiskFreePercent = $row.DiskFreePercent
+                        DiskFreePercentDelta = 0
+                        TotalErrors = $row.TotalErrors
+                        TotalErrorsDelta = 0
+                        UnsafeShutdowns = $row.UnsafeShutdowns
+                        UnsafeShutdownsDelta = 0
+                    }
+                } else {
+                    # UnsafeShutdownsDelta: 0 si current o prior es null, sino current - prior
+                    $usDelta = 0
+                    if ($null -ne $currentRow.UnsafeShutdowns -and $null -ne $row.UnsafeShutdowns) {
+                        $usDelta = [int]($currentRow.UnsafeShutdowns - $row.UnsafeShutdowns)
+                    }
+                    [PSCustomObject]@{
+                        Timestamp = $row.Timestamp
+                        Source = 'file'
+                        HealthScore = $row.HealthScore
+                        HealthScoreDelta = [int]($currentRow.HealthScore - $row.HealthScore)
+                        RAMUsedPercent = $row.RAMUsedPercent
+                        RAMUsedPercentDelta = [double][math]::Round(($currentRow.RAMUsedPercent - $row.RAMUsedPercent), 2)
+                        CommitPercent = $row.CommitPercent
+                        CommitPercentDelta = [double][math]::Round(($currentRow.CommitPercent - $row.CommitPercent), 2)
+                        DiskFreePercent = $row.DiskFreePercent
+                        DiskFreePercentDelta = [double][math]::Round(($currentRow.DiskFreePercent - $row.DiskFreePercent), 2)
+                        TotalErrors = $row.TotalErrors
+                        TotalErrorsDelta = [int]($currentRow.TotalErrors - $row.TotalErrors)
+                        UnsafeShutdowns = $row.UnsafeShutdowns
+                        UnsafeShutdownsDelta = $usDelta
+                    }
+                }
+            }
+        } else {
+            # Solo 1 (o 0) reporte: no hay con que comparar
+            $result.Rows = foreach ($row in $allRows) {
+                [PSCustomObject]@{
+                    Timestamp = $row.Timestamp
+                    Source = $row.Source
+                    HealthScore = $row.HealthScore
+                    HealthScoreDelta = 0
+                    RAMUsedPercent = $row.RAMUsedPercent
+                    RAMUsedPercentDelta = 0
+                    CommitPercent = $row.CommitPercent
+                    CommitPercentDelta = 0
+                    DiskFreePercent = $row.DiskFreePercent
+                    DiskFreePercentDelta = 0
+                    TotalErrors = $row.TotalErrors
+                    TotalErrorsDelta = 0
+                    UnsafeShutdowns = $row.UnsafeShutdowns
+                    UnsafeShutdownsDelta = 0
+                }
+            }
+        }
+
+        return $result
+    } catch {
+        Write-Warning "Error calculando tendencia: $_"
+        return @{
+            ReportCount = 0
+            DaysRequested = $Days
+            Rows = @()
+        }
     }
 }
 
@@ -695,7 +1063,9 @@ function Export-HealthCheckJson {
 function Invoke-PerformanceAction {
     param(
         [ValidateSet('CleanTemp', 'RestartExplorer', 'StopDockerDesktop', 'PoolGuidance')]
-        [string]$Action
+        [string]$Action,
+        [switch]$WhatIf,
+        [switch]$Force
     )
 
     switch ($Action) {
@@ -705,25 +1075,45 @@ function Invoke-PerformanceAction {
                 (Join-Path $env:LOCALAPPDATA 'Temp')
             ) | Select-Object -Unique
 
+            # ponytail: recolectar primero para WhatIf/confirmacion sin borrar
+            $files = foreach ($target in $targets) {
+                if (-not $target -or -not (Test-Path $target)) { continue }
+                Get-ChildItem -LiteralPath $target -Force -File -Recurse -ErrorAction SilentlyContinue
+            }
+            $files = @($files)
+            $totalMB = [math]::Round((($files | Measure-Object Length -Sum).Sum / 1MB), 2)
+
+            if ($WhatIf) {
+                Write-Host "`nModo simulacion: se eliminarian $($files.Count) archivos ($totalMB MB). No se borro nada." -ForegroundColor Yellow
+                $files | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.FullName)" -ForegroundColor White }
+                if ($files.Count -gt 10) { Write-Host "  ... y $($files.Count - 10) mas" -ForegroundColor White }
+                return
+            }
+
+            Write-Host "`nSe eliminaran $($files.Count) archivos ($totalMB MB) de temporales." -ForegroundColor Yellow
+            if ($Force) {
+                Write-Host "Modo -Force: sin confirmacion." -ForegroundColor Yellow
+            } else {
+                # ponytail: sin consola interactiva no colgar, salir con aviso
+                if (-not [Environment]::UserInteractive) { Write-Host "Sin consola interactiva: use -Force para limpiar sin confirmacion. No se borro nada.`n" -ForegroundColor Yellow; return }
+                $confirm = Read-Host "Confirmar limpieza (S/N)"
+                if ($confirm -notin @('S', 's', 'Y', 'y', 'Si', 'SI', 'si')) { Write-Host "Limpieza cancelada.`n" -ForegroundColor Yellow; return }
+            }
+
             $deletedFiles = 0
             $freedBytes = 0
-
-            foreach ($target in $targets) {
-                if (-not $target -or -not (Test-Path $target)) { continue }
-
-                Get-ChildItem -LiteralPath $target -Force -File -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-                    try {
-                        $freedBytes += $_.Length
-                        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
-                        $deletedFiles++
-                    } catch {
-                    }
+            foreach ($f in $files) {
+                try {
+                    Remove-Item -LiteralPath $f.FullName -Force -ErrorAction Stop
+                    $deletedFiles++
+                    $freedBytes += $f.Length
+                } catch {
                 }
             }
 
             Write-Host "`nLimpieza de temporales finalizada." -ForegroundColor Green
             Write-Host "Archivos eliminados: $deletedFiles" -ForegroundColor White
-            Write-Host "Espacio potencial recuperado: $([math]::Round($freedBytes / 1MB, 2)) MB`n" -ForegroundColor White
+            Write-Host "Espacio recuperado: $([math]::Round($freedBytes / 1MB, 2)) MB`n" -ForegroundColor White
             return
         }
         'RestartExplorer' {
@@ -744,8 +1134,42 @@ function Invoke-PerformanceAction {
                 return
             }
 
-            $dockerProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
-            Write-Host "`nDocker Desktop y procesos asociados detenidos.`n" -ForegroundColor Green
+            # ponytail: orden graceful; wsl --shutdown solo si sigue vivo, -Force ultimo recurso
+            if (Get-Command docker -ErrorAction SilentlyContinue) {
+                try {
+                    $ids = docker ps --format "{{.ID}}" 2>$null
+                    foreach ($id in @($ids)) {
+                        if ($id) { try { docker stop -t 10 $id 2>$null | Out-Null } catch {} }
+                    }
+                } catch { Write-Host "Docker no responde: se continua con el cierre gradual." -ForegroundColor Yellow }
+            }
+            $dockerProcesses | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch {} }
+            Start-Sleep -Seconds 3
+            $still = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                $_.ProcessName -match 'Docker|com\.docker|Docker Desktop'
+            }
+            if (-not $still) {
+                Write-Host "`nDocker Desktop detenido correctamente.`n" -ForegroundColor Green
+                return
+            }
+            if (Get-Command wsl -ErrorAction SilentlyContinue) {
+                try { wsl --shutdown 2>$null } catch {}
+                Start-Sleep -Seconds 2
+                $still = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+                    $_.ProcessName -match 'Docker|com\.docker|Docker Desktop'
+                }
+                if (-not $still) {
+                    Write-Host "`nDocker Desktop detenido correctamente.`n" -ForegroundColor Green
+                    return
+                }
+            }
+            if (-not $Force) {
+                Write-Host "`nDocker Desktop sigue en ejecucion. Reintente con -Force para forzar el cierre.`n" -ForegroundColor Yellow
+                return
+            }
+            Write-Host "`nForzando cierre de Docker Desktop (-Force)...`n" -ForegroundColor Yellow
+            $still | Stop-Process -Force -ErrorAction SilentlyContinue
+            Write-Host "Docker Desktop y procesos asociados detenidos.`n" -ForegroundColor Green
             return
         }
         'PoolGuidance' {
@@ -838,19 +1262,14 @@ $($Data.Summary.ExecutiveSummary)
     | BitLocker critico | $($Data.Events.BitLockerCritical) | $bitLockerStatus |
     | WSL corriendo | $wslRunningText | N/A |
 | Docker corriendo | $dockerRunningText | N/A |
-
----
-
-## Diferencias con baseline
 "@
 
+    # ponytail: sin diferencias no se imprime la seccion
     if ($Comparison.Differences.Count -gt 0) {
-        $content += "`n| Metrica | Valor | Nivel |`n|---------|-------|-------|`n"
+        $content += "`n---`n`n## Diferencias con baseline`n`n| Metrica | Valor | Nivel |`n|---------|-------|-------|`n"
         foreach ($diff in $Comparison.Differences) {
             $content += "| $($diff.Metric) | $($diff.Value) | $($diff.Level) |`n"
         }
-    } else {
-        $content += "`nNo hay diferencias significativas con el baseline o no existe baseline.`n"
     }
 
     $content += @"
@@ -935,6 +1354,30 @@ $($Data.Summary.ExecutiveSummary)
 
     foreach ($volume in $Data.Disk.Volumes) {
         $content += "| $($volume.Drive) | $($volume.Label) | $($volume.FreeGB) | $($volume.TotalGB) | $($volume.FreePercent) | $($volume.FileSystem) |`n"
+    }
+
+    # Detectar si smartctl aporto datos en al menos un disco
+    # ponytail: .md resumido a 5 columnas; recoleccion intacta
+    $content += "`n### Salud SMART`n`n| Modelo | Salud | Temp (C) | Desgaste (%) | Falla predicha |`n|--------|-------|----------|--------------|----------------|`n"
+    $content += "`n"
+
+    if ($Data.DiskHealth) {
+        $diskHealthList = @($Data.DiskHealth)
+        if ($diskHealthList.Count -gt 0) {
+            foreach ($d in $diskHealthList) {
+                $tempStr = if ($null -eq $d.TemperatureC) { 'N/A' } else { "$($d.TemperatureC)" }
+                $wearStr = if ($null -eq $d.WearPercent) { 'N/A' } else { "$($d.WearPercent)" }
+                $predictStr = if ([string]::IsNullOrEmpty($d.PredictFailure)) { 'N/A' } else { [string]$d.PredictFailure }
+                $content += "| $($d.Model) | $($d.HealthStatus) | $tempStr | $wearStr | $predictStr |`n"
+            }
+    } else {
+        $content += "| No detectados | - | - | - | - |`n"
+    }
+    if (-not [string]::IsNullOrEmpty($Data.DiskHealthHint)) {
+        $content += "`n> **Nota:** $($Data.DiskHealthHint)`n"
+    }
+    } else {
+        $content += "| No detectados | - | - | - | - |`n"
     }
 
     $content += @"
@@ -1026,6 +1469,38 @@ Indicadores rapidos:
 
 ---
 
+## Tendencia (ultimos $($Data.Trend.ReportCount) reportes)
+
+"@
+
+    if ($Data.Trend.ReportCount -lt 2) {
+        $content += "> Necesita al menos 2 reportes para calcular tendencia. Hoy: $($Data.Trend.ReportCount).`n"
+    } else {
+        $content += @"
+| Fecha | Health Score | RAM usada (%) | Commit (%) | Disco libre (%) | Errores relevantes | UnsafeShutdowns |
+|-------|--------------|---------------|------------|-----------------|---------------------|------------------|
+"@
+        $content += "`n"
+        # current es siempre Rows[0] (Get-ReportTrend lo prepende)
+        $currentUnsafeForDelta = @($Data.Trend.Rows)[0].UnsafeShutdowns
+        foreach ($row in $Data.Trend.Rows) {
+            $tag = if ($row.Source -eq 'current') { ' (actual)' } else { '' }
+            $hsDelta = if ($row.Source -eq 'current') { '0' } else { if ($row.HealthScoreDelta -gt 0) { "+$($row.HealthScoreDelta)" } else { "$($row.HealthScoreDelta)" } }
+            $ramDelta = if ($row.Source -eq 'current') { '0' } else { if ($row.RAMUsedPercentDelta -gt 0) { "+$($row.RAMUsedPercentDelta)" } else { "$($row.RAMUsedPercentDelta)" } }
+            $cmDelta = if ($row.Source -eq 'current') { '0' } else { if ($row.CommitPercentDelta -gt 0) { "+$($row.CommitPercentDelta)" } else { "$($row.CommitPercentDelta)" } }
+            $dfDelta = if ($row.Source -eq 'current') { '0' } else { if ($row.DiskFreePercentDelta -gt 0) { "+$($row.DiskFreePercentDelta)" } else { "$($row.DiskFreePercentDelta)" } }
+            $teDelta = if ($row.Source -eq 'current') { '0' } else { if ($row.TotalErrorsDelta -gt 0) { "+$($row.TotalErrorsDelta)" } else { "$($row.TotalErrorsDelta)" } }
+            $usStr = if ($null -eq $row.UnsafeShutdowns) { 'N/A' } else { "$($row.UnsafeShutdowns)" }
+            # Delta: para current siempre '0'; para prior, N/A si current o prior es null (no hay delta computable)
+            $usDelta = if ($row.Source -eq 'current') { '0' } else { if ($null -eq $currentUnsafeForDelta -or $null -eq $row.UnsafeShutdowns) { 'N/A' } else { if ($row.UnsafeShutdownsDelta -gt 0) { "+$($row.UnsafeShutdownsDelta)" } else { "$($row.UnsafeShutdownsDelta)" } } }
+            $content += "| $($row.Timestamp)$tag | $($row.HealthScore) ($hsDelta) | $($row.RAMUsedPercent) ($ramDelta) | $($row.CommitPercent) ($cmDelta) | $($row.DiskFreePercent) ($dfDelta) | $($row.TotalErrors) ($teDelta) | $usStr ($usDelta) |`n"
+        }
+    }
+
+    $content += @"
+
+---
+
 ## Informacion del reporte
 
 - Fecha: $timestamp
@@ -1046,7 +1521,10 @@ Indicadores rapidos:
 function Invoke-HealthCheck {
     param(
         [switch]$SaveBaseline,
-        [switch]$NoPause
+        [switch]$NoPause,
+        [int]$CPUSampleSeconds = 5,
+        [int]$TrendDays = 7,
+        [string]$SmartCtlPath = ""
     )
 
     $scriptPath = $PSScriptRoot
@@ -1069,7 +1547,7 @@ function Invoke-HealthCheck {
     $data.System = Get-SystemInfo
 
     Write-Host "Recolectando metricas de CPU..." -ForegroundColor Yellow
-    $data.CPU = Get-CPUMetrics
+    $data.CPU = Get-CPUMetrics -SampleSeconds $CPUSampleSeconds
 
     Write-Host "Recolectando metricas de memoria..." -ForegroundColor Yellow
     $data.Memory = Get-MemoryMetrics
@@ -1077,11 +1555,14 @@ function Invoke-HealthCheck {
     Write-Host "Analizando procesos..." -ForegroundColor Yellow
     $data.Processes = Get-TopProcesses
 
-    Write-Host "Revisando servicios ASUS..." -ForegroundColor Yellow
-    $data.Services = Get-ASUSServices
-
     Write-Host "Analizando disco..." -ForegroundColor Yellow
     $data.Disk = Get-DiskInfo
+
+    Write-Host "Leyendo salud SMART..." -ForegroundColor Yellow
+    # Determinar ruta de smartctl: param si viene, sino default portable junto al script
+    $smartCtlResolved = if (-not [string]::IsNullOrEmpty($SmartCtlPath)) { $SmartCtlPath } else { (Join-Path $scriptPath "tools\smartmontools\bin\smartctl.exe") }
+    $data.DiskHealth = Get-DiskHealth -SmartCtlPath $smartCtlResolved
+    $data.DiskHealthHint = $Script:DiskHealthHint
 
     Write-Host "Revisando eventos..." -ForegroundColor Yellow
     $data.Events = Get-RecentEvents
@@ -1144,6 +1625,9 @@ function Invoke-HealthCheck {
         ExecutiveSummary = $summary
     }
 
+    Write-Host "Calculando tendencia de reportes..." -ForegroundColor Yellow
+    $data.Trend = Get-ReportTrend -ReportsPath $reportsPath -CurrentData $data -Days $TrendDays
+
     if ($SaveBaseline) {
         Write-Host "`nGuardando baseline..." -ForegroundColor Yellow
         Save-Baseline -Data $data -Path $baselinePath
@@ -1162,34 +1646,46 @@ function Invoke-HealthCheck {
     Write-Host "`nGenerando reportes..." -ForegroundColor Yellow
     $reportPath = New-HealthCheckReport -ReportPath $reportsPath -Data $data -Comparison $comparison
     $jsonReportPath = Export-HealthCheckJson -ReportPath $reportsPath -Data $data
+    # ponytail: rotacion simple, solo health-check-* .md/.json, conserva 30 mas nuevos
+    Get-ChildItem -Path $reportsPath -Filter 'health-check-*' -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in '.md', '.json' } | Sort-Object Name -Descending | Select-Object -Skip 30 | Remove-Item -Force -ErrorAction SilentlyContinue
 
-    $finalStatusColor = switch ($comparison.Status) {
-        "OK" { "Green" }
-        "Advertencia" { "Yellow" }
-        "Critico" { "Red" }
-        "Baseline inicial" { "Cyan" }
-        default { "White" }
+    # ponytail: veredicto unico desde HealthScore; Comparison queda como dato interno (.md/score).
+    $verdict = switch ($data.HealthScore.Level) {
+        "Bueno" { @{ Text = "OK"; Color = "Green" } }
+        "Atencion" { @{ Text = "ATENCION"; Color = "Yellow" } }
+        default { @{ Text = "CRITICO"; Color = "Red" } }
     }
-    $statusEmoji = switch ($comparison.Status) {
-        "OK" { "[OK]" }
-        "Advertencia" { "[ADVERTENCIA]" }
-        "Critico" { "[CRITICO]" }
-        "Sin baseline" { "[SIN BASELINE]" }
-        "Baseline inicial" { "[INICIAL]" }
-        default { "[?]" }
-    }
+    $baselineText = if ($null -eq $comparison.BaselineAge) { "sin baseline" } else { "hace $([math]::Round($comparison.BaselineAge / 24, 1)) dias" }
 
     Write-Host "`n=== Resumen ===`n" -ForegroundColor Cyan
-    Write-Host "Estado: $statusEmoji $($comparison.Status)" -ForegroundColor $finalStatusColor
+    Write-Host "Estado: $($verdict.Text)" -ForegroundColor $verdict.Color
     Write-Host "Health score: $($data.HealthScore.Value)/100 ($($data.HealthScore.Level))" -ForegroundColor White
-    Write-Host "CPU promedio: $($data.CPU.AverageUsagePercent)%" -ForegroundColor White
-    Write-Host "RAM usada: $($data.Memory.RAMUsedPercent)%" -ForegroundColor White
-    Write-Host "Commit: $($data.Memory.CommitPercent)%" -ForegroundColor White
-    Write-Host "Actividad de disco: $($data.Disk.ActiveTimePercent)%" -ForegroundColor White
-    Write-Host "Uptime: $($data.System.UptimeHuman)" -ForegroundColor White
-    Write-Host "Errores relevantes: $($data.Events.TotalErrors)" -ForegroundColor White
-    Write-Host "Reporte Markdown: $reportPath" -ForegroundColor Green
-    Write-Host "Reporte JSON: $jsonReportPath`n" -ForegroundColor Green
+    Write-Host "Baseline: $baselineText | Fecha: $($data.System.Timestamp)" -ForegroundColor White
+    Write-Host "`nAcciones principales:" -ForegroundColor Cyan
+    $topFindings = @($data.HealthScore.Findings) | Select-Object -First 3
+    if ($topFindings.Count -eq 0) {
+        Write-Host "Sin hallazgos criticos." -ForegroundColor White
+    } else {
+        for ($i = 0; $i -lt $topFindings.Count; $i++) { Write-Host "$($i + 1). $($topFindings[$i])" -ForegroundColor White }
+    }
+    $cpuText = if ($null -eq $data.CPU.AverageUsagePercent) { "NO MEDIDO" } else { "$($data.CPU.AverageUsagePercent)%" }
+    @(
+        [PSCustomObject]@{ Metrica = "RAM usada"; Valor = "$($data.Memory.RAMUsedPercent)%" }
+        [PSCustomObject]@{ Metrica = "Commit"; Valor = "$($data.Memory.CommitPercent)%" }
+        [PSCustomObject]@{ Metrica = "CPU promedio"; Valor = $cpuText }
+        [PSCustomObject]@{ Metrica = "Disco libre"; Valor = "$($data.Disk.FreePercent)%" }
+        [PSCustomObject]@{ Metrica = "Errores 72h"; Valor = "$($data.Events.TotalErrors)" }
+    ) | Format-Table -AutoSize
+    # ponytail: sparkline ASCII con Rows ya calculados, 1 linea
+    $chrono = @($data.Trend.Rows | Select-Object -ExpandProperty HealthScore)
+    if ($chrono.Count -gt 0) {
+        [array]::Reverse($chrono)
+        $blocks = @(' ', '.', ':', '-', '=', '+', '*', '#')
+        $tMin = ($chrono | Measure-Object -Minimum).Minimum; $tMax = ($chrono | Measure-Object -Maximum).Maximum
+        $spark = foreach ($v in $chrono) { if ($tMax -eq $tMin) { $blocks[4] } else { $blocks[[int][math]::Round(($v - $tMin) / ($tMax - $tMin) * 7)] } }
+        Write-Host "Tendencia 7d: $($chrono -join ' ') $($spark -join '')" -ForegroundColor Cyan
+    }
+    Write-Host "Reporte: $reportPath" -ForegroundColor Green
 
     if (-not $NoPause) {
         Write-Host "Presione una tecla para salir..." -ForegroundColor Gray
@@ -1199,10 +1695,19 @@ function Invoke-HealthCheck {
 
 $saveBaseline = $args -contains "-SaveBaseline"
 $noPause = $args -contains "-NoPause"
+$cpuSampleSeconds = 5
+$trendDays = 7
+$smartCtlPathArg = ""
+$cpuIdx = [Array]::IndexOf($args, "-CPUSampleSeconds")
+if ($cpuIdx -ge 0 -and $cpuIdx + 1 -lt $args.Count) { [int]$cpuSampleSeconds = $args[$cpuIdx + 1] }
+$trendIdx = [Array]::IndexOf($args, "-TrendDays")
+if ($trendIdx -ge 0 -and $trendIdx + 1 -lt $args.Count) { [int]$trendDays = $args[$trendIdx + 1] }
+$smartCtlIdx = [Array]::IndexOf($args, "-SmartCtlPath")
+if ($smartCtlIdx -ge 0 -and $smartCtlIdx + 1 -lt $args.Count) { $smartCtlPathArg = $args[$smartCtlIdx + 1] }
 $actionIndex = [Array]::IndexOf($args, "-Action")
 
 if ($actionIndex -ge 0 -and $actionIndex + 1 -lt $args.Count) {
-    Invoke-PerformanceAction -Action $args[$actionIndex + 1]
+    Invoke-PerformanceAction -Action $args[$actionIndex + 1] -WhatIf:($args -contains "-WhatIf") -Force:($args -contains "-Force")
 } else {
-    Invoke-HealthCheck -SaveBaseline:$saveBaseline -NoPause:$noPause
+    Invoke-HealthCheck -SaveBaseline:$saveBaseline -NoPause:$noPause -CPUSampleSeconds $cpuSampleSeconds -TrendDays $trendDays -SmartCtlPath $smartCtlPathArg
 }
